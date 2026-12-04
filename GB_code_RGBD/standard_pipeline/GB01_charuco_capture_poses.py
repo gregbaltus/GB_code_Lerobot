@@ -32,6 +32,7 @@ Need at least ~6 poses, ideally 15-20, before running GB02.
 Run with: /home/gregory/miniconda3/envs/lerobot/bin/python GB01_charuco_capture_poses.py
 """
 
+import glob
 import os
 import time
 import traceback
@@ -47,6 +48,7 @@ from lerobot.robots.so_follower.so101_follower.so101_follower import SO101Follow
 from lerobot.teleoperators.so_leader.so101_leader.config_so101_leader import SO101LeaderConfig
 from lerobot.teleoperators.so_leader.so101_leader.so101_leader import SO101Leader
 from lerobot.utils.control_utils import init_keyboard_listener, is_headless
+from lerobot.utils.visualization_utils import init_rerun, log_rerun_data
 
 # ---------------------------------------------------------------------------
 # Robot / teleop -- same ports as every other GB_code_RGBD script
@@ -116,10 +118,42 @@ def main():
     print(f"URDF joint names (FK input order): {kinematics.joint_names}")
 
     os.makedirs(OUTPUT_DIR, exist_ok=True)
+    # Clear any frames/poses left over from a previous session -- otherwise a
+    # shorter new capture leaves old high-numbered frame_*.png files sitting
+    # alongside the new (fewer) ones, which GB02 then sees as a frame-count
+    # vs. poses-count mismatch (confirmed: this happened for real, 50 files
+    # vs. 46 poses, after a 46-pose session followed a larger one).
+    stale = glob.glob(os.path.join(OUTPUT_DIR, "frame_*.png"))
+    poses_path = os.path.join(OUTPUT_DIR, "poses.npy")
+    if os.path.exists(poses_path):
+        stale.append(poses_path)
+    if stale:
+        print(f"Clearing {len(stale)} file(s) from a previous capture session ...")
+        for f in stale:
+            os.remove(f)
 
     with dai.Pipeline(dai.Device()) as pipeline:
         device = pipeline.getDefaultDevice()
         print(f"OAK-D connected: {device.getDeviceName()}  USB speed: {device.getUsbSpeed().name}")
+
+        # Factory intrinsics, read directly off the device -- GB02 uses these
+        # instead of self-calibrating from the captured ChArUco views. Tried
+        # self-calibration first (cv2.calibrateCamera() from the captured
+        # frames): with the board always roughly facing the overhead camera,
+        # there isn't enough viewing-angle diversity to pin down focal length
+        # reliably -- confirmed empirically (solved fx drifted from 543px to
+        # 1119px between an 8-pose and 23-pose run, while OAK-D's own factory
+        # fx is 1143px, measured directly from the device). Reading the real
+        # calibration once here avoids that whole failure mode.
+        calib = device.readCalibration()
+        factory_camera_matrix = np.array(calib.getCameraIntrinsics(dai.CameraBoardSocket.CAM_A, *RGB_SIZE))
+        factory_dist_coeffs = np.array(calib.getDistortionCoefficients(dai.CameraBoardSocket.CAM_A))
+        np.save(
+            os.path.join(OUTPUT_DIR, "oakd_factory_intrinsics.npy"),
+            {"camera_matrix": factory_camera_matrix, "dist_coeffs": factory_dist_coeffs},
+        )
+        print(f"Saved OAK-D factory intrinsics (fx={factory_camera_matrix[0, 0]:.1f}px "
+              f"at {RGB_SIZE[0]}x{RGB_SIZE[1]}).")
 
         rgb_cam = pipeline.create(dai.node.Camera)
         rgb_cam.setSensorType(dai.CameraSensorType.COLOR)
@@ -137,7 +171,7 @@ def main():
         teleop_config = SO101LeaderConfig(port=TELEOP_PORT, id=TELEOP_ID)
         teleop = SO101Leader(teleop_config)
 
-        teleop_action_processor, robot_action_processor, _robot_observation_processor = make_default_processors()
+        teleop_action_processor, robot_action_processor, robot_observation_processor = make_default_processors()
 
         last_rgb = None
         gripper2base_list = []
@@ -148,6 +182,23 @@ def main():
             teleop.connect()
             print("Robot + teleop connected.")
 
+            # Lock the gripper/jaw joint for the WHOLE capture session. The
+            # hoe replaced the moving jaw, not the fixed palm -- so if the
+            # board is mounted on the hoe, it only stays rigid relative to
+            # gripper_frame_link as long as the jaw angle never changes.
+            # Teleop drives "gripper.pos" from the leader's trigger every
+            # cycle just like every other joint, with nothing to stop it
+            # drifting pose to pose -- confirmed as the likely cause of a
+            # calibration consistency check getting WORSE (348mm) after
+            # mounting the board more rigidly, since gluing it down fixes
+            # board-to-hoe rigidity but does nothing about hoe-to-jaw-angle
+            # rigidity. Fix: pin the follower's commanded gripper position to
+            # its value at the start of this session, overriding teleop for
+            # that one joint only, every cycle, for the rest of the capture.
+            fixed_gripper_pos = robot.get_observation()["gripper.pos"]
+            print(f"Locking gripper/jaw at {fixed_gripper_pos:.2f} for the whole capture session.")
+
+            init_rerun(session_name="charuco_capture_poses")
             listener, events = init_keyboard_listener()
             print(
                 "\nTeleop the arm so the board is visible to OAK-D.\n"
@@ -161,15 +212,21 @@ def main():
                 start = time.perf_counter()
 
                 obs = robot.get_observation()
+                obs_processed = robot_observation_processor(obs)
 
                 rgb_pkt = rgb_queue.tryGet()
                 if rgb_pkt is not None:
                     last_rgb = cv2.cvtColor(rgb_pkt.getCvFrame(), cv2.COLOR_BGR2RGB)
+                if last_rgb is not None:
+                    obs_processed["oakd_rgb"] = last_rgb
 
                 act = teleop.get_action()
                 act_processed_teleop = teleop_action_processor((act, obs))
                 robot_action_to_send = robot_action_processor((act_processed_teleop, obs))
+                robot_action_to_send["gripper.pos"] = fixed_gripper_pos
                 robot.send_action(robot_action_to_send)
+
+                log_rerun_data(observation=obs_processed, action=act_processed_teleop)
 
                 if events["exit_early"]:
                     if events["stop_recording"]:

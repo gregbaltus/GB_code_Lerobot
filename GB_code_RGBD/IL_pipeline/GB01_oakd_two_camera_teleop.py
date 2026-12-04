@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-GB02_oakd_two_camera_teleop.py
+GB01_oakd_two_camera_teleop.py
 
 Teleoperates the SO-101 (leader -> follower, same ports as the rest of this
 project) while treating the single OAK-D RGB-D camera as TWO lerobot
@@ -42,7 +42,7 @@ much of the 8-bit range is "wasted" vs usefully spent on your real depths.
 Press ESC to stop (same keybinding as every other GB_code_* script, via
 lerobot's own init_keyboard_listener()).
 
-Run with: /home/gregory/miniconda3/envs/lerobot/bin/python GB02_oakd_two_camera_teleop.py
+Run with: /home/gregory/miniconda3/envs/lerobot/bin/python GB01_oakd_two_camera_teleop.py
 (depthai was installed into the `lerobot` conda env for this script --
 confirmed to coexist fine with the SO101Follower/Leader imports.)
 """
@@ -120,7 +120,7 @@ def encode_depth_as_image(depth_mm, min_mm=DEPTH_MIN_MM, max_mm=DEPTH_MAX_MM):
 
 
 def main():
-    print("GB02 -- OAK-D two-camera-trick teleop")
+    print("GB01 -- OAK-D two-camera-trick teleop")
     print("=" * 50)
 
     with dai.Pipeline(dai.Device()) as pipeline:
